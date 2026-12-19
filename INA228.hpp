@@ -8,12 +8,48 @@ depends: []
 // clang-format on
 
 #include <cstdint>
-#include <memory>
+#include <optional>
+#include <utility>
 
 #include "i2c.hpp"
 #include "message.hpp"
 #include "semaphore.hpp"
 #include "timebase.hpp"
+
+namespace INA228Detail
+{
+// 新接口在初始化时注册一次设备。LibXR v2.0.1 直接在总线上访问寄存器。
+// Register once on device-based buses. LibXR v2.0.1 addresses the bus directly.
+template <typename Bus>
+auto BindDevice(Bus& bus, uint16_t address)
+{
+  if constexpr (requires { bus.RegisterDevice(address); })
+  {
+    return bus.RegisterDevice(address);
+  }
+  else
+  {
+    struct Device
+    {
+      Bus& bus_;
+      uint16_t address_;
+
+      LibXR::ErrorCode MemRead(uint16_t reg, LibXR::RawData data,
+                               LibXR::ReadOperation& op)
+      {
+        return bus_.MemRead(address_, reg, data, op);
+      }
+
+      LibXR::ErrorCode MemWrite(uint16_t reg, LibXR::ConstRawData data,
+                                LibXR::WriteOperation& op)
+      {
+        return bus_.MemWrite(address_, reg, data, op);
+      }
+    };
+    return Device{bus, address};
+  }
+}
+}  // namespace INA228Detail
 
 /**
  * @brief INA228 数字功率监测模块，支持连续转换和单次触发。
@@ -157,8 +193,8 @@ class INA228
     /// 启用芯片温度转换和读取
     /// Enable die temperature conversion and readout
     bool sample_die_temp = true;
-    /// 每次阻塞操作超时，0 或 UINT32_MAX 按 50 ms 处理。
-    /// Per-operation timeout. Zero or UINT32_MAX selects 50 ms.
+    /// 传给 LibXR 的阻塞操作超时，设备句柄接口仅限制排队时间。
+    /// LibXR blocking timeout in ms. Device handles apply it to queueing only.
     uint32_t i2c_timeout_ms = 50;
     /// 自动配置重试间隔，0 按 1 ms 处理。
     /// Automatic configuration retry interval, at least 1 ms.
@@ -197,8 +233,7 @@ class INA228
                                .retry_interval_ms = 1000,
                                .triggered = false,
                                .conversion_timeout_ms = 15000})
-      : i2c_addr_(param.i2c_addr),
-        adcrange_div4_(param.adcrange_div4),
+      : adcrange_div4_(param.adcrange_div4),
         adc_config_(BuildAdcConfig(param)),
         sample_interval_ms_(param.sample_interval_ms == 0 ? 1 : param.sample_interval_ms),
         auto_init_(param.auto_init),
@@ -207,10 +242,14 @@ class INA228
         conversion_timeout_ms_(
             param.conversion_timeout_ms == 0 ? 15000 : param.conversion_timeout_ms),
         topic_data_(LibXR::Topic::CreateTopic<Data>(param.data_topic_name)),
-        i2c_(std::addressof(i2c)),
         op_read_block_(sem_i2c_, Timeout(param.i2c_timeout_ms)),
         op_write_block_(sem_i2c_, Timeout(param.i2c_timeout_ms))
   {
+    if (param.i2c_addr >= 0x40u && param.i2c_addr <= 0x4Fu)
+    {
+      device_.emplace(INA228Detail::BindDevice(i2c, param.i2c_addr));
+    }
+
     // SHUNT_CAL 固定为 0x1000，分流电阻和量程决定电流换算系数。
     // With SHUNT_CAL fixed at 0x1000, the shunt and range set the current scale.
     const uint32_t shunt_uohm =
@@ -318,7 +357,7 @@ class INA228
   {
     uint16_t manufacturer = 0;
     uint16_t device = 0;
-    if (i2c_addr_ < 0x40u || i2c_addr_ > 0x4Fu)
+    if (!device_)
     {
       return Fail(Status::DEVICE_MISMATCH);
     }
@@ -453,9 +492,8 @@ class INA228
   bool ReadReg16(uint8_t reg, uint16_t& out)
   {
     uint8_t raw[2] = {};
-    const auto EC =
-        i2c_->MemRead(i2c_addr_, reg, LibXR::RawData(raw, sizeof(raw)), op_read_block_);
-    if (EC != LibXR::ErrorCode::OK)
+    if (device_->MemRead(reg, LibXR::RawData(raw, sizeof(raw)), op_read_block_) !=
+        LibXR::ErrorCode::OK)
     {
       return false;
     }
@@ -470,17 +508,15 @@ class INA228
         static_cast<uint8_t>(value >> 8),
         static_cast<uint8_t>(value & 0xFFu),
     };
-    const auto ERROR_CODE = i2c_->MemWrite(
-        i2c_addr_, reg, LibXR::ConstRawData(raw, sizeof(raw)), op_write_block_);
-    return ERROR_CODE == LibXR::ErrorCode::OK;
+    return device_->MemWrite(reg, LibXR::ConstRawData(raw, sizeof(raw)),
+                             op_write_block_) == LibXR::ErrorCode::OK;
   }
 
   bool ReadReg24(uint8_t reg, uint32_t& out)
   {
     uint8_t raw[3] = {};
-    const auto ERROR_CODE =
-        i2c_->MemRead(i2c_addr_, reg, LibXR::RawData(raw, sizeof(raw)), op_read_block_);
-    if (ERROR_CODE != LibXR::ErrorCode::OK)
+    if (device_->MemRead(reg, LibXR::RawData(raw, sizeof(raw)), op_read_block_) !=
+        LibXR::ErrorCode::OK)
     {
       return false;
     }
@@ -493,9 +529,8 @@ class INA228
   bool ReadReg40(uint8_t reg, uint64_t& out)
   {
     uint8_t raw[5] = {};
-    const auto EC =
-        i2c_->MemRead(i2c_addr_, reg, LibXR::RawData(raw, sizeof(raw)), op_read_block_);
-    if (EC != LibXR::ErrorCode::OK)
+    if (device_->MemRead(reg, LibXR::RawData(raw, sizeof(raw)), op_read_block_) !=
+        LibXR::ErrorCode::OK)
     {
       return false;
     }
@@ -581,7 +616,6 @@ class INA228
     return Status::OK;
   }
 
-  const uint16_t i2c_addr_;
   const bool adcrange_div4_;
   const uint16_t adc_config_;
   const uint32_t sample_interval_ms_;
@@ -602,7 +636,8 @@ class INA228
   Data data_;
   LibXR::Topic topic_data_;
 
-  LibXR::I2C* i2c_ = nullptr;
+  using Device = decltype(INA228Detail::BindDevice(std::declval<LibXR::I2C&>(), 0));
+  std::optional<Device> device_;
   LibXR::Semaphore sem_i2c_;
   LibXR::ReadOperation op_read_block_;
   LibXR::WriteOperation op_write_block_;

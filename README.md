@@ -270,9 +270,13 @@ The synchronized configuration retains continuous conversion by default. Code th
 
 模块依赖 LibXR，使用 C++20。硬件包括一片通过 I2C 连接的 INA228 和外部分流电阻。BSP 负责初始化 I2C 和时间基准，通过 `XR_REGISTER` 注册总线，并按后端要求配置总线超时。
 
+模块按 LibXR 的 I2C 接口在编译时选择寄存器访问方式。LibXR v2.0.1 直接通过总线读写寄存器。提供 `RegisterDevice()` 的版本在构造时为合法地址注册一次设备，重试复用该句柄。注册本身不产生总线传输。设备句柄的 `i2c_timeout_ms` 只限制排队时间，传输开始后需等待底层操作结束。
+
 同一任务串行调用模块方法，其他任务通过 Topic 获取副本。配置成功需要两次读取和三次写入。启用温度时，正常连续采样需要八次寄存器读取，单次模式需要六次，另有触发写入和每次未就绪轮询的一次诊断读取。关闭温度后每个有效样本少一次读取。每次 I2C 事务都可能阻塞，实际采样间隔还受总线速度和监控循环中其他模块影响。
 
 The Module requires LibXR and C++20. Hardware consists of one INA228 connected over I2C and an external shunt resistor. The BSP initializes the bus and timebase, registers the bus and configures any backend-specific bus timeout.
+
+The module selects the register interface at compile time. LibXR v2.0.1 provides register access on the bus. On versions with `RegisterDevice()`, construction registers a valid address once and retries reuse the same handle. Registration generates no bus traffic. With device handles, `i2c_timeout_ms` limits queueing time only. An active transfer waits for physical completion.
 
 One task calls the module methods serially. Other tasks receive copies through the Topic. Successful setup uses two reads and three writes. With temperature enabled, a complete continuous read takes eight register reads. A single-shot result takes six, plus a trigger write and one diagnostic read per pending poll. Disabling temperature saves one read per valid sample. Each I2C transfer can block. Bus speed and other modules in the monitor loop also affect the sample interval.
 
