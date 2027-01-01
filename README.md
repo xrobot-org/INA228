@@ -4,32 +4,32 @@
 
 ## 1. 模块作用 / Purpose
 
-INA228 通过 I2C 配置芯片，在 `OnMonitor()` 中读取分流电压、总线电压、电流、功率和可选的芯片温度，并将测量结果和诊断状态发布到 Topic。默认连续转换，芯片同时累计能量和电荷。单次触发模式适用于需要逐轮读取同一组寄存器的场景。
+INA228 通过 I2C 配置芯片，在独立的 `MEDIUM` 优先级采样线程（`ina228_thread`）中读取分流电压、总线电压、电流、功率和可选的芯片温度，并将测量结果和诊断状态发布到 Topic。`OnMonitor()` 仅对最近采样结果做纯内存有限值检查，不访问 I2C 总线。默认连续转换，芯片同时累计能量和电荷。单次触发模式适用于需要逐轮读取同一组寄存器的场景。
 
-`auto_init` 为 `true` 时，构造函数只尝试一次配置。模块先检查 7 位地址、厂商 ID（`0x5449`）和器件 ID（高 12 位为 `0x228`），匹配后依次写入 `CONFIG`、`SHUNT_CAL`（`0x1000`）和 `ADC_CONFIG`，最后一次写入启动首轮转换。失败后，`OnMonitor()` 按 `retry_interval_ms` 重试。手动模式下，构造函数不访问总线，调用方负责配置及重试。
+`auto_init` 为 `true` 时，构造函数尝试一次配置。模块先检查 7 位地址、厂商 ID（`0x5449`）和器件 ID（高 12 位为 `0x228`），匹配后依次写入 `CONFIG`、`SHUNT_CAL`（`0x1000`）和 `ADC_CONFIG`，最后一次写入启动首轮转换。失败后，采样线程按 `retry_interval_ms` 自动重试。手动模式下，构造函数不访问总线，调用方负责配置及重试，配置成功后采样线程自动按周期读取。
 
-- **连续转换**（`triggered = false`）默认写入 `0xFB68`。芯片持续更新各通道。模块按 `sample_interval_ms` 检查转换完成标志 `CNVRF`，就绪后读取测量值和硬件累计值。读取较慢时，中间结果可能被覆盖，分次读取的寄存器也可能来自不同轮次。
-- **单次触发**（`triggered = true`）在其他参数取默认值时写入 `0x7B68`。每次调用 `OnMonitor()` 都可检查正在进行的转换。读完本轮并满足最小触发间隔后，后续调用才会启动下一轮。各通道依次转换，读出期间结果保持稳定。芯片的能量和电荷累计在该模式下无效。
+- **连续转换**（`triggered = false`）默认写入 `0xFB68`。芯片持续更新各通道。采样线程按 `sample_interval_ms` 检查转换完成标志 `CNVRF`，就绪后读取测量值和硬件累计值。读取较慢时，中间结果可能被覆盖，分次读取的寄存器也可能来自不同轮次。
+- **单次触发**（`triggered = true`）在其他参数取默认值时写入 `0x7B68`。采样线程在单次转换进行期间以 2 ms 短周期轮询 `CNVRF`，读完本轮并满足最小触发间隔后启动下一轮。各通道依次转换，读出期间结果保持稳定。芯片的能量和电荷累计在该模式下无效。
 
-模块提供以下公共方法。
+模块提供以下公共方法（均由内部 `LibXR::Mutex` 保护，可跨线程调用）。
 
-- `void OnMonitor()` 由 XRobot 监控循环调用，处理配置重试、转换触发、读取和发布。
-- `const Data& GetData() const` 返回最近结果的内部引用，后续配置或采样会更新其内容。
+- `void OnMonitor()` 由 XRobot 监控循环调用，纯内存检查最近一次有效采样是否出现非有限浮点数，不执行任何寄存器读写。
+- `Data GetData() const` 返回最近采样或诊断状态的线程安全副本。
 - `bool IsConfigured() const` 返回当前配置是否有效。配置成功后仍需等待首个有效样本。
 - `bool ConfigureDevice()` 尝试配置一次，成功返回 `true` 并将缓存置为 `NOT_READY`，失败原因见 `GetData().status`。
 - `bool ResetAccumulators()` 在已配置时通过 `CONFIG.RSTACC` 清零硬件累加器。读写成功返回 `true`，缓存由下一次采样更新。未配置时返回 `false`。
 
-INA228 configures the chip over I2C. `OnMonitor()` reads shunt voltage, bus voltage, current, power and optional die temperature, then publishes measurements and diagnostics to a Topic. Continuous conversion is the default and includes hardware energy and charge totals. Single-shot mode keeps the results of one round stable during readout.
+INA228 configures the chip over I2C and uses a dedicated `MEDIUM`-priority sampling thread (`ina228_thread`) to read shunt voltage, bus voltage, current, power and optional die temperature, publishing measurements and diagnostics to a Topic. `OnMonitor()` performs a pure in-memory finite-value check without touching the I2C bus. Continuous conversion is the default and includes hardware energy and charge totals. Single-shot mode keeps the results of one round stable during readout.
 
-With `auto_init` enabled, the constructor attempts setup once. The module checks the 7-bit address, manufacturer ID (`0x5449`) and upper 12 bits of the device ID (`0x228`) before writing `CONFIG`, `SHUNT_CAL` (`0x1000`) and `ADC_CONFIG` in that order. The last write starts the first conversion. After a failure, `OnMonitor()` retries at `retry_interval_ms` intervals. In manual mode the constructor leaves the bus idle and the caller handles setup and retries.
+With `auto_init` enabled, the constructor attempts setup once. The module checks the 7-bit address, manufacturer ID (`0x5449`) and upper 12 bits of the device ID (`0x228`) before writing `CONFIG`, `SHUNT_CAL` (`0x1000`) and `ADC_CONFIG` in that order. The last write starts the first conversion. After a failure, the sampling thread retries at `retry_interval_ms` intervals. In manual mode the constructor leaves the bus idle and the caller handles setup and retries; once configured, the sampling thread polls automatically.
 
-- **Continuous conversion** (`triggered = false`) uses `0xFB68` by default. The chip keeps updating its channels. The module checks the conversion-ready flag `CNVRF` at `sample_interval_ms` intervals and reads the results and hardware totals when ready. Slow polling can skip results. Separate reads can span conversion rounds.
-- **Single-shot conversion** (`triggered = true`) uses `0x7B68` with the other defaults. Each `OnMonitor()` call can poll an outstanding conversion. A later call starts the next round after readout and the minimum trigger interval. Channels convert sequentially and the results stay stable during readout. Hardware energy and charge totals are invalid in this mode.
+- **Continuous conversion** (`triggered = false`) uses `0xFB68` by default. The chip keeps updating its channels. The sampling thread checks the conversion-ready flag `CNVRF` at `sample_interval_ms` intervals and reads the results and hardware totals when ready. Slow polling can skip results. Separate reads can span conversion rounds.
+- **Single-shot conversion** (`triggered = true`) uses `0x7B68` with the other defaults. The sampling thread polls `CNVRF` every 2 ms while a conversion is pending, and starts the next round once readout finishes and the minimum trigger interval elapses. Channels convert sequentially and the results stay stable during readout. Hardware energy and charge totals are invalid in this mode.
 
-The Module provides the following public methods.
+The Module provides the following thread-safe public methods (serialized internally by `LibXR::Mutex`).
 
-- `void OnMonitor()` handles retries, triggers, readout and publication in the XRobot monitor loop.
-- `const Data& GetData() const` returns a reference to internal data updated by subsequent setup or sampling.
+- `void OnMonitor()` checks the latest valid sample in memory for non-finite values in the XRobot monitor loop without performing any bus I/O.
+- `Data GetData() const` returns a thread-safe snapshot of the latest measurement or diagnostic status.
 - `bool IsConfigured() const` reports the configuration state. The first valid sample follows successful setup.
 - `bool ConfigureDevice()` attempts setup once. Success returns `true` and sets the cached result to `NOT_READY`. On failure, `GetData().status` reports the cause.
 - `bool ResetAccumulators()` clears the hardware totals through `CONFIG.RSTACC` on a configured device. It returns `true` on successful I2C transactions and `false` if unconfigured. The next sample updates the cache.
@@ -123,7 +123,8 @@ INA228(LibXR::I2C& i2c,
                              .i2c_timeout_ms = 50,
                              .retry_interval_ms = 1000,
                              .triggered = false,
-                             .conversion_timeout_ms = 15000});
+                             .conversion_timeout_ms = 15000,
+                             .task_stack_depth = 1024});
 ```
 
 依赖参数 `i2c` 是 BSP 通过 `XR_REGISTER` 注册的 `LibXR::I2C` 总线。总线的生命周期须覆盖模块实例。
@@ -143,6 +144,7 @@ INA228(LibXR::I2C& i2c,
 - `retry_interval_ms` 为自动配置失败或失效后的重试间隔，默认 1000 ms，0 按 1 ms 处理。
 - `triggered` 默认 `false`，设为 `true` 选择单次触发。
 - `conversion_timeout_ms` 为单次触发到读完的时限，默认 15000 ms，0 按 15000 ms 处理。达到时限时，即使刚读到就绪数据，该样本也会被丢弃。
+- `task_stack_depth` 为采样线程 `ina228_thread` 的栈深度，默认 `1024`，0 按 `1024` 处理。
 
 The `i2c` dependency is a `LibXR::I2C` bus registered by the BSP with `XR_REGISTER`. The bus must outlive the module instance.
 
@@ -161,13 +163,14 @@ The `i2c` dependency is a `LibXR::I2C` bus registered by the BSP with `XR_REGIST
 - `retry_interval_ms` sets the automatic retry interval after setup fails or configuration is lost. It defaults to 1000 ms. Zero selects 1 ms.
 - `triggered` defaults to `false`. Set it to `true` for single-shot conversion.
 - `conversion_timeout_ms` covers the time from a single-shot trigger through readout. The default and the fallback for zero are 15000 ms. A result read at or after the deadline is discarded even if ready.
+- `task_stack_depth` sets the stack depth of the `ina228_thread` sampling thread. The default and the fallback for zero are `1024`.
 
 | 类型 / Type | 可选值 / Values |
 | --- | --- |
 | `INA228::Averaging` | `AVG_1`, `AVG_4`, `AVG_16`, `AVG_64`, `AVG_128`, `AVG_256`, `AVG_512`, `AVG_1024` |
 | `INA228::ConversionTime` | `US_50`, `US_84`, `US_150`, `US_280`, `US_540`, `US_1052`, `US_2074`, `US_4120` |
 
-一轮标称转换时间等于启用通道的转换时间之和乘以平均次数。默认三通道为 3.156 ms，选择 `AVG_16` 后为 50.496 ms。此时 50 ms 的单次转换时限过短，还需为监控循环、任务调度和寄存器读取预留时间。
+一轮标称转换时间等于启用通道的转换时间之和乘以平均次数。默认三通道为 3.156 ms，选择 `AVG_16` 后为 50.496 ms。此时 50 ms 的单次转换时限过短，还需为轮询、任务调度和寄存器读取预留时间。
 
 The nominal round time is the sum of the enabled channel times multiplied by the averaging count. The three default channels take 3.156 ms or 50.496 ms with `AVG_16`. A 50 ms single-shot deadline is too short in the latter case. Allow extra time for polling, scheduling and register reads.
 
@@ -177,21 +180,21 @@ The nominal round time is the sum of the enabled channel times multiplied by the
 | --- | --- | --- | --- |
 | `data_topic_name`（默认 `ina228_data`） | 发布 | `INA228::Data` | 功率监测采样及诊断状态，字段见第 2 节 |
 
-构造和手动配置只更新内部状态。监控循环在读取完成、自动重试失败或触发写入失败时发布结果。等待采样间隔、重试成功或仅启动一次转换时不发布。一次触发后可能连续收到多个 `NOT_READY`。订阅端先检查 `status` 和 `valid`，避免使用无效字段。升级后需用同一版 `Data` 重新编译发布端和订阅端。
+构造和手动配置只更新内部状态。采样线程在读取完成、自动重试失败或触发写入失败时发布结果。等待采样间隔、重试成功或仅启动一次转换时不发布。一次触发后可能连续收到多个 `NOT_READY`。订阅端先检查 `status` 和 `valid`，避免使用无效字段。升级后需用同一版 `Data` 重新编译发布端和订阅端。
 
 | Topic | Direction | Type | Meaning |
 | --- | --- | --- | --- |
 | `data_topic_name` (default `ina228_data`) | Publish | `INA228::Data` | Measurement and diagnostic status, fields in section 2 |
 
-Construction and manual setup update internal state only. The monitor publishes after a read attempt, a failed automatic retry or a failed trigger write. Waiting for an interval, successfully retrying setup and starting a conversion produce no publication. Several `NOT_READY` messages can follow one trigger. Subscribers check `status` and `valid` before using the fields. Rebuild publishers and subscribers against the same `Data` definition after an upgrade.
+Construction and manual setup update internal state only. The sampling thread publishes after a read attempt, a failed automatic retry or a failed trigger write. Waiting for an interval, successfully retrying setup and starting a conversion produce no publication. Several `NOT_READY` messages can follow one trigger. Subscribers check `status` and `valid` before using the fields. Rebuild publishers and subscribers against the same `Data` definition after an upgrade.
 
 ## 5. 配置示例 / Configuration Example
 
 ### 5.1 连续转换 / Continuous Conversion
 
-以下示例采用 `xrobot instance add xrobot-org/INA228` 生成的默认参数。`i2c1` 为 BSP 通过 `XR_REGISTER` 注册的 I2C 名称。`settings.monitor_sleep_ms` 设置两次监控循环之间的休眠时间。
+以下示例采用 `xrobot instance add xrobot-org/INA228` 生成的默认参数。`i2c1` 为 BSP 通过 `XR_REGISTER` 注册的 I2C 名称。
 
-This example uses the defaults generated by `xrobot instance add xrobot-org/INA228`. The BSP registers `i2c1` with `XR_REGISTER`. The `settings.monitor_sleep_ms` setting controls the sleep between monitor rounds.
+This example uses the defaults generated by `xrobot instance add xrobot-org/INA228`. The BSP registers `i2c1` with `XR_REGISTER`.
 
 ```yaml
 modules:
@@ -215,15 +218,14 @@ modules:
           retry_interval_ms: 1000
           triggered: false
           conversion_timeout_ms: 15000
-settings:
-  monitor_sleep_ms: 10
+          task_stack_depth: 1024
 ```
 
 ### 5.2 单次触发 / Single-Shot Conversion
 
-以下为同一实例的另一种配置，使用 500 µΩ 分流电阻，最小触发间隔 10 ms，监控循环休眠 2 ms。配置成功即启动首轮转换。等待期间每轮监控都可检查 `CNVRF`，读到有效结果后再按触发间隔安排下一轮。该例的 `accumulators_valid` 始终为 `false`。
+以下为同一实例的另一种配置，使用 500 µΩ 分流电阻，最小触发间隔 10 ms。配置成功即启动首轮转换，等待期间采样线程每 2 ms 检查 `CNVRF`，读到有效结果后再按触发间隔安排下一轮。该例的 `accumulators_valid` 始终为 `false`。
 
-This alternative configuration uses a 500 µΩ shunt, a 10 ms minimum trigger interval and a 2 ms monitor sleep. Setup starts the first conversion. Each monitor round can check `CNVRF` while the conversion is pending. After a successful read, the trigger interval governs the next start. In this example `accumulators_valid` remains `false`.
+This alternative configuration uses a 500 µΩ shunt and a 10 ms minimum trigger interval. Setup starts the first conversion. The sampling thread checks `CNVRF` every 2 ms while the conversion is pending. After a successful read, the trigger interval governs the next start. In this example `accumulators_valid` remains `false`.
 
 ```yaml
 modules:
@@ -247,15 +249,14 @@ modules:
           retry_interval_ms: 1000
           triggered: true
           conversion_timeout_ms: 50
-settings:
-  monitor_sleep_ms: 2
+          task_stack_depth: 1024
 ```
 
 ### 5.3 旧配置迁移 / Migrating Existing Configurations
 
-C++ 中原有六字段的 `INA228::Param` 聚合初始化仍可使用，新增字段取默认值。XRobot 1.0.1 要求 YAML 列出全部字段。BSP 切换到新版模块后，若 `User/xrobot.yaml` 仍只有原来的六个字段，在 BSP 根目录执行以下命令，补齐九个默认值并重新生成入口。
+C++ 中原有六字段的 `INA228::Param` 聚合初始化仍可使用，新增字段取默认值。XRobot 1.0.2 要求 YAML 列出全部字段。BSP 切换到新版模块后，若 `User/xrobot.yaml` 仍缺少新增字段，在 BSP 根目录执行以下命令，补齐默认值并重新生成入口。
 
-Existing six-field C++ aggregate initializers for `INA228::Param` use the defaults for the added fields. XRobot 1.0.1 requires all fields in YAML. Once the BSP has resolved the new module, run the following commands from the BSP root if `User/xrobot.yaml` still contains only the original six fields.
+Existing six-field C++ aggregate initializers for `INA228::Param` use the defaults for the added fields. XRobot 1.0.2 requires all fields in YAML. Once the BSP has resolved the new module, run the following commands from the BSP root if `User/xrobot.yaml` omits newly added fields.
 
 ```sh
 xrobot sync -c User/xrobot.yaml
@@ -268,16 +269,16 @@ The synchronized configuration retains continuous conversion by default. Code th
 
 ## 6. 依赖与硬件 / Dependencies and Hardware
 
-模块依赖 LibXR，使用 C++20。硬件包括一片通过 I2C 连接的 INA228 和外部分流电阻。BSP 负责初始化 I2C 和时间基准，通过 `XR_REGISTER` 注册总线，并按后端要求配置总线超时。
+模块依赖 LibXR（需提供 `LibXR::Thread` 与 `LibXR::Mutex`），使用 C++20。硬件包括一片通过 I2C 连接的 INA228 和外部分流电阻。BSP 负责初始化 I2C 和时间基准，通过 `XR_REGISTER` 注册总线，并按后端要求配置总线超时。
 
-模块按 LibXR 的 I2C 接口在编译时选择寄存器访问方式。LibXR v2.0.1 直接通过总线读写寄存器。提供 `RegisterDevice()` 的版本在构造时为合法地址注册一次设备，重试复用该句柄。注册本身不产生总线传输。设备句柄的 `i2c_timeout_ms` 只限制排队时间，传输开始后需等待底层操作结束。
+模块使用 LibXR `I2CDevice`（`i2c.RegisterDevice()`）在构造时为合法地址注册一次设备，重试复用该句柄。注册本身不产生总线传输。设备句柄的 `i2c_timeout_ms` 只限制排队时间，传输开始后需等待底层操作结束。
 
-同一任务串行调用模块方法，其他任务通过 Topic 获取副本。配置成功需要两次读取和三次写入。启用温度时，正常连续采样需要八次寄存器读取，单次模式需要六次，另有触发写入和每次未就绪轮询的一次诊断读取。关闭温度后每个有效样本少一次读取。每次 I2C 事务都可能阻塞，实际采样间隔还受总线速度和监控循环中其他模块影响。
+采样线程独立执行周期读取，避免阻塞 `XRobotMain` 的监控循环。配置成功需要两次读取和三次写入。启用温度时，正常连续采样需要八次寄存器读取，单次模式需要六次，另有触发写入和每次未就绪轮询的一次诊断读取。关闭温度后每个有效样本少一次读取。
 
-The Module requires LibXR and C++20. Hardware consists of one INA228 connected over I2C and an external shunt resistor. The BSP initializes the bus and timebase, registers the bus and configures any backend-specific bus timeout.
+The Module requires LibXR (with `LibXR::Thread` and `LibXR::Mutex`) and C++20. Hardware consists of one INA228 connected over I2C and an external shunt resistor. The BSP initializes the bus and timebase, registers the bus and configures any backend-specific bus timeout.
 
-The module selects the register interface at compile time. LibXR v2.0.1 provides register access on the bus. On versions with `RegisterDevice()`, construction registers a valid address once and retries reuse the same handle. Registration generates no bus traffic. With device handles, `i2c_timeout_ms` limits queueing time only. An active transfer waits for physical completion.
+The Module registers an `I2CDevice` handle via `i2c.RegisterDevice()` once during construction for valid addresses and reuses that handle across retries. Registration generates no bus traffic. With device handles, `i2c_timeout_ms` limits queueing time only; an active transfer waits for physical completion.
 
-One task calls the module methods serially. Other tasks receive copies through the Topic. Successful setup uses two reads and three writes. With temperature enabled, a complete continuous read takes eight register reads. A single-shot result takes six, plus a trigger write and one diagnostic read per pending poll. Disabling temperature saves one read per valid sample. Each I2C transfer can block. Bus speed and other modules in the monitor loop also affect the sample interval.
+The dedicated sampling thread performs periodic readout without blocking the `XRobotMain` monitor loop. Successful setup uses two reads and three writes. With temperature enabled, a complete continuous read takes eight register reads. A single-shot result takes six, plus a trigger write and one diagnostic read per pending poll. Disabling temperature saves one read per valid sample.
 
 [INA228 数据手册 / INA228 Data Sheet](https://www.ti.com/lit/ds/symlink/ina228.pdf)
