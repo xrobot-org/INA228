@@ -7,57 +7,40 @@ depends: []
 === END MANIFEST === */
 // clang-format on
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <optional>
-#include <utility>
 
 #include "i2c.hpp"
+#include "logger.hpp"
 #include "message.hpp"
-#include "semaphore.hpp"
+#include "mutex.hpp"
+#include "thread.hpp"
 #include "timebase.hpp"
 
 namespace INA228Detail
 {
-// 新接口在初始化时注册一次设备。LibXR v2.0.1 直接在总线上访问寄存器。
-// Register once on device-based buses. LibXR v2.0.1 addresses the bus directly.
-template <typename Bus>
-auto BindDevice(Bus& bus, uint16_t address)
+struct DeviceAccess
 {
-  if constexpr (requires { bus.RegisterDevice(address); })
+  DeviceAccess(LibXR::I2C& bus, uint16_t address, std::chrono::milliseconds timeout)
+      : device_(bus.RegisterDevice(address)),
+        read_(LibXR::MakeSync(device_.MemRead, timeout)),
+        write_(LibXR::MakeSync(device_.MemWrite, timeout))
   {
-    return bus.RegisterDevice(address);
   }
-  else
-  {
-    struct Device
-    {
-      Bus& bus_;
-      uint16_t address_;
 
-      LibXR::ErrorCode MemRead(uint16_t reg, LibXR::RawData data,
-                               LibXR::ReadOperation& op)
-      {
-        return bus_.MemRead(address_, reg, data, op);
-      }
-
-      LibXR::ErrorCode MemWrite(uint16_t reg, LibXR::ConstRawData data,
-                                LibXR::WriteOperation& op)
-      {
-        return bus_.MemWrite(address_, reg, data, op);
-      }
-    };
-    return Device{bus, address};
-  }
-}
+  LibXR::I2CDevice device_;
+  LibXR::SyncTimed<&LibXR::I2CDevice::MemRead> read_;
+  LibXR::SyncTimed<&LibXR::I2CDevice::MemWrite> write_;
+};
 }  // namespace INA228Detail
 
 /**
- * @brief INA228 数字功率监测模块，支持连续转换和单次触发。
- *        INA228 digital power monitor with continuous and single-shot conversion.
- *
- * @note 由同一任务串行调用各方法。I2C 操作会阻塞，其他任务通过 Topic 获取数据。
- *       Call the methods serially from one task. I2C transfers block the caller.
- *       Other tasks receive samples through the Topic.
+ * @brief INA228 数字功率监测模块，由独立采样线程负责配置重试与周期读取，支持连续转换和单次触发。
+ *        INA228 digital power monitor with a dedicated sampling thread for setup retry
+ *        and periodic readout, supporting continuous and single-shot conversion.
  */
 class INA228
 {
@@ -175,8 +158,8 @@ class INA228
     /// 发布测量结果的 Topic 名称。
     /// Name of the Topic that publishes the measurement.
     const char* data_topic_name;
-    /// 构造时尝试配置，失败后由 OnMonitor 重试。
-    /// Attempt setup at construction and retry in OnMonitor on failure.
+    /// 构造时尝试配置，失败后由采样线程重试。
+    /// Attempt setup at construction and retry in the sampling thread on failure.
     bool auto_init;
     /// 所有启用通道的平均次数
     /// Averaging count for all enabled channels
@@ -206,11 +189,14 @@ class INA228
     /// 单次触发至读完的时限，包含平均、轮询与读取。0 按 15000 ms 处理。
     /// Single-shot deadline through readout, in ms. Zero selects 15000 ms.
     uint32_t conversion_timeout_ms = 15000;
+    /// 采样线程栈深度，0 按 1024 处理。
+    /// Sampling thread stack depth. Zero selects 1024.
+    size_t task_stack_depth = 1024;
   };
 
   /**
-   * @brief 自动初始化只尝试一次，失败后由 OnMonitor 重试。
-   *        Attempt automatic setup once. OnMonitor handles retries.
+   * @brief 自动初始化只尝试一次，后续配置重试与采样由独立线程执行。
+   *        Attempt automatic setup once; a dedicated thread handles retries and sampling.
    *
    * @param i2c INA228 所在的 I2C 总线，生命周期须覆盖模块实例。
    *            I2C bus that outlives the module instance.
@@ -232,7 +218,8 @@ class INA228
                                .i2c_timeout_ms = 50,
                                .retry_interval_ms = 1000,
                                .triggered = false,
-                               .conversion_timeout_ms = 15000})
+                               .conversion_timeout_ms = 15000,
+                               .task_stack_depth = 1024})
       : adcrange_div4_(param.adcrange_div4),
         adc_config_(BuildAdcConfig(param)),
         sample_interval_ms_(param.sample_interval_ms == 0 ? 1 : param.sample_interval_ms),
@@ -241,13 +228,12 @@ class INA228
         triggered_(param.triggered),
         conversion_timeout_ms_(
             param.conversion_timeout_ms == 0 ? 15000 : param.conversion_timeout_ms),
-        topic_data_(LibXR::Topic::CreateTopic<Data>(param.data_topic_name)),
-        op_read_block_(sem_i2c_, Timeout(param.i2c_timeout_ms)),
-        op_write_block_(sem_i2c_, Timeout(param.i2c_timeout_ms))
+        topic_data_(LibXR::Topic::CreateTopic<Data>(param.data_topic_name))
   {
     if (param.i2c_addr >= 0x40u && param.i2c_addr <= 0x4Fu)
     {
-      device_.emplace(INA228Detail::BindDevice(i2c, param.i2c_addr));
+      device_.emplace(i2c, param.i2c_addr,
+                      std::chrono::milliseconds{Timeout(param.i2c_timeout_ms)});
     }
 
     // SHUNT_CAL 固定为 0x1000，分流电阻和量程决定电流换算系数。
@@ -263,89 +249,52 @@ class INA228
     {
       ConfigureDevice();
     }
+
+    const size_t stack_depth = param.task_stack_depth == 0 ? 1024 : param.task_stack_depth;
+    thread_.Create(this, ThreadFunc, "ina228_thread", stack_depth,
+                   LibXR::Thread::Priority::MEDIUM);
   }
 
   /**
-   * @brief 轮询配置和转换状态，发布采样或故障。等待下一轮时直接返回。
-   *        Poll setup and conversion state. Publish a sample or fault when due.
-   *
-   * @note 单次触发后可多次发布 NOT_READY，触发本身不发布。
-   *       A trigger publishes nothing. Subsequent polls may publish NOT_READY
-   *       multiple times before the conversion completes.
+   * @brief 监控回调：纯内存检查最近一次有效采样是否出现非有限浮点数，不执行任何寄存器读写。
+   *        Monitor callback: check the latest valid sample in memory for non-finite
+   *        values without performing any bus I/O.
    */
   void OnMonitor()
   {
-    const uint32_t now = NowMs();
-    if (!configured_)
+    const Data snap = GetData();
+    if (snap.valid &&
+        (!std::isfinite(snap.shunt_voltage_v) || !std::isfinite(snap.bus_voltage_v) ||
+         !std::isfinite(snap.current_a) || !std::isfinite(snap.power_w) ||
+         (snap.has_die_temp && !std::isfinite(snap.die_temperature_c)) ||
+         (snap.accumulators_valid &&
+          (!std::isfinite(snap.energy_j) || !std::isfinite(snap.charge_c)))))
     {
-      if (auto_init_ && now - last_attempt_ms_ >= retry_interval_ms_ &&
-          !ConfigureDevice())
-      {
-        topic_data_.Publish(data_);
-      }
-      return;
+      XR_LOG_WARN("INA228: non-finite sample detected.");
     }
-
-    // 单次转换已启动时每轮都检查就绪标志，间隔只限制下一次触发。
-    // Poll an outstanding conversion every round. Only starts are rate-limited.
-    if (!pending_ && now - last_sample_ms_ < sample_interval_ms_)
-    {
-      return;
-    }
-    if (triggered_ && !pending_)
-    {
-      if (!WriteReg16(REG_ADC_CONFIG, adc_config_))
-      {
-        Fail(Status::I2C_ERROR);
-        topic_data_.Publish(data_);
-        return;
-      }
-      pending_ = true;
-      last_sample_ms_ = NowMs();
-      return;
-    }
-
-    if (!triggered_)
-    {
-      last_sample_ms_ = now;
-    }
-
-    Data sample{};
-    sample.status = ReadAll(sample);
-    sample.timestamp_ms = NowMs();
-    if (triggered_ && sample.timestamp_ms - last_sample_ms_ >= conversion_timeout_ms_ &&
-        (sample.status == Status::NOT_READY || sample.status == Status::OK))
-    {
-      sample.status = Status::CONVERSION_TIMEOUT;
-    }
-    pending_ = triggered_ && sample.status == Status::NOT_READY;
-    if (sample.status == Status::I2C_ERROR || sample.status == Status::MEMORY_ERROR ||
-        sample.status == Status::CONVERSION_TIMEOUT)
-    {
-      Fail(sample.status, sample.diag_alert);
-    }
-    else
-    {
-      sample.valid = sample.status == Status::OK;
-      sample.accumulators_valid = sample.valid && !triggered_;
-      data_ = sample;
-    }
-    topic_data_.Publish(data_);
   }
 
   /**
-   * @brief 在监控任务中读取最近结果。
-   *        Inspect the latest result in the monitor task.
-   * @return 实例内部数据的引用，后续配置或采样会更新其内容。
-   *         A reference to internal data updated by setup and sampling.
+   * @brief 线程安全地读取最近一次采样或诊断结果副本。
+   *        Return a thread-safe snapshot of the latest sample or diagnostic status.
+   * @return 最近一次配置或采样结果副本。
+   *         Copy of the latest setup or sampling state.
    */
-  const Data& GetData() const { return data_; }
+  Data GetData() const
+  {
+    LibXR::Mutex::LockGuard lock(mutex_);
+    return data_;
+  }
 
   /**
    * @return 最近一次配置仍有效时返回 true。样本有效性由 Data::valid 表示。
    *         True while configured. Check Data::valid for sample validity.
    */
-  bool IsConfigured() const { return configured_; }
+  bool IsConfigured() const
+  {
+    LibXR::Mutex::LockGuard lock(mutex_);
+    return configured_;
+  }
 
   /**
    * @brief 校验地址及器件标识，尝试配置一次并启动首轮转换。
@@ -355,34 +304,8 @@ class INA228
    */
   bool ConfigureDevice()
   {
-    uint16_t manufacturer = 0;
-    uint16_t device = 0;
-    if (!device_)
-    {
-      return Fail(Status::DEVICE_MISMATCH);
-    }
-    if (!ReadReg16(REG_MANUFACTURER_ID, manufacturer) ||
-        !ReadReg16(REG_DEVICE_ID, device))
-    {
-      return Fail(Status::I2C_ERROR);
-    }
-    if (manufacturer != 0x5449u || (device & 0xFFF0u) != 0x2280u)
-    {
-      return Fail(Status::DEVICE_MISMATCH);
-    }
-    // 写入 ADC_CONFIG 会启动转换，因此先配置校准寄存器。
-    // Write calibration before ADC_CONFIG starts the first conversion.
-    if (!WriteReg16(REG_CONFIG, adcrange_div4_ ? CONFIG_ADCRANGE : 0u) ||
-        !WriteReg16(REG_SHUNT_CAL, SHUNT_CALIBRATION_DEFAULT) ||
-        !WriteReg16(REG_ADC_CONFIG, adc_config_))
-    {
-      return Fail(Status::I2C_ERROR);
-    }
-    configured_ = true;
-    pending_ = triggered_;
-    last_sample_ms_ = NowMs();
-    data_ = {};
-    return true;
+    LibXR::Mutex::LockGuard lock(mutex_);
+    return ConfigureDeviceLocked();
   }
 
   /**
@@ -394,6 +317,7 @@ class INA228
    */
   bool ResetAccumulators()
   {
+    LibXR::Mutex::LockGuard lock(mutex_);
     if (!configured_)
     {
       return false;
@@ -403,7 +327,7 @@ class INA228
         !WriteReg16(REG_CONFIG, static_cast<uint16_t>(config | CONFIG_RSTACC)) ||
         !WriteReg16(REG_CONFIG, static_cast<uint16_t>(config & ~CONFIG_RSTACC)))
     {
-      return Fail(Status::I2C_ERROR);
+      return FailLocked(Status::I2C_ERROR);
     }
     return true;
   }
@@ -437,6 +361,157 @@ class INA228
 
   static constexpr float BUS_VOLTAGE_LSB_V = 195.3125e-6f;
 
+  static void ThreadFunc(INA228* self)
+  {
+    while (true)
+    {
+      bool should_publish = false;
+      Data published{};
+      uint32_t sleep_ms = 10u;
+      {
+        LibXR::Mutex::LockGuard lock(self->mutex_);
+        sleep_ms = self->PollStepLocked(should_publish, published);
+      }
+      if (should_publish)
+      {
+        self->topic_data_.Publish(published);
+      }
+      LibXR::Thread::Sleep(std::max<uint32_t>(1u, sleep_ms));
+    }
+  }
+
+  uint32_t PollStepLocked(bool& should_publish, Data& published)
+  {
+    const uint32_t now = NowMs();
+    if (!configured_)
+    {
+      if (!auto_init_)
+      {
+        return std::clamp<uint32_t>(sample_interval_ms_, 5u, 50u);
+      }
+      const uint32_t elapsed = now - last_attempt_ms_;
+      if (elapsed < retry_interval_ms_)
+      {
+        return std::clamp<uint32_t>(retry_interval_ms_ - elapsed, 1u, 50u);
+      }
+      if (!ConfigureDeviceLocked())
+      {
+        if (!io_failed_)
+        {
+          io_failed_ = true;
+          XR_LOG_WARN("INA228: setup failed (status=%u).",
+                      static_cast<unsigned>(data_.status));
+        }
+        should_publish = true;
+        published = data_;
+        return std::clamp<uint32_t>(retry_interval_ms_, 1u, 50u);
+      }
+      io_failed_ = false;
+      return pending_ ? 2u : std::clamp<uint32_t>(sample_interval_ms_, 1u, 50u);
+    }
+
+    // 单次转换已启动时短周期轮询就绪标志，间隔只限制下一次触发。
+    // Poll an outstanding conversion promptly; only starts are rate-limited.
+    if (!pending_)
+    {
+      const uint32_t elapsed = now - last_sample_ms_;
+      if (elapsed < sample_interval_ms_)
+      {
+        return std::clamp<uint32_t>(sample_interval_ms_ - elapsed, 1u, 50u);
+      }
+      if (triggered_)
+      {
+        if (!WriteReg16(REG_ADC_CONFIG, adc_config_))
+        {
+          FailLocked(Status::I2C_ERROR);
+          if (!io_failed_)
+          {
+            io_failed_ = true;
+            XR_LOG_WARN("INA228: trigger write failed.");
+          }
+          should_publish = true;
+          published = data_;
+          return std::clamp<uint32_t>(retry_interval_ms_, 1u, 50u);
+        }
+        pending_ = true;
+        last_sample_ms_ = NowMs();
+        return 2u;
+      }
+      last_sample_ms_ = now;
+    }
+
+    Data sample{};
+    sample.status = ReadAll(sample);
+    sample.timestamp_ms = NowMs();
+    if (triggered_ && sample.timestamp_ms - last_sample_ms_ >= conversion_timeout_ms_ &&
+        (sample.status == Status::NOT_READY || sample.status == Status::OK))
+    {
+      sample.status = Status::CONVERSION_TIMEOUT;
+    }
+    pending_ = triggered_ && sample.status == Status::NOT_READY;
+    if (sample.status == Status::I2C_ERROR || sample.status == Status::MEMORY_ERROR ||
+        sample.status == Status::CONVERSION_TIMEOUT)
+    {
+      FailLocked(sample.status, sample.diag_alert);
+      if (!io_failed_)
+      {
+        io_failed_ = true;
+        XR_LOG_WARN("INA228: readout failed (status=%u).",
+                    static_cast<unsigned>(sample.status));
+      }
+      should_publish = true;
+      published = data_;
+      return std::clamp<uint32_t>(retry_interval_ms_, 1u, 50u);
+    }
+
+    io_failed_ = false;
+    sample.valid = sample.status == Status::OK;
+    sample.accumulators_valid = sample.valid && !triggered_;
+    data_ = sample;
+    should_publish = true;
+    published = data_;
+    if (pending_)
+    {
+      return 2u;
+    }
+    const uint32_t spent = sample.timestamp_ms - last_sample_ms_;
+    const uint32_t remain =
+        (spent < sample_interval_ms_) ? (sample_interval_ms_ - spent) : 1u;
+    return std::clamp<uint32_t>(remain, 1u, 50u);
+  }
+
+  bool ConfigureDeviceLocked()
+  {
+    uint16_t manufacturer = 0;
+    uint16_t device = 0;
+    if (!device_)
+    {
+      return FailLocked(Status::DEVICE_MISMATCH);
+    }
+    if (!ReadReg16(REG_MANUFACTURER_ID, manufacturer) ||
+        !ReadReg16(REG_DEVICE_ID, device))
+    {
+      return FailLocked(Status::I2C_ERROR);
+    }
+    if (manufacturer != 0x5449u || (device & 0xFFF0u) != 0x2280u)
+    {
+      return FailLocked(Status::DEVICE_MISMATCH);
+    }
+    // 写入 ADC_CONFIG 会启动转换，因此先配置校准寄存器。
+    // Write calibration before ADC_CONFIG starts the first conversion.
+    if (!WriteReg16(REG_CONFIG, adcrange_div4_ ? CONFIG_ADCRANGE : 0u) ||
+        !WriteReg16(REG_SHUNT_CAL, SHUNT_CALIBRATION_DEFAULT) ||
+        !WriteReg16(REG_ADC_CONFIG, adc_config_))
+    {
+      return FailLocked(Status::I2C_ERROR);
+    }
+    configured_ = true;
+    pending_ = triggered_;
+    last_sample_ms_ = NowMs();
+    data_ = {};
+    return true;
+  }
+
   static constexpr uint16_t BuildAdcConfig(const Param& param)
   {
     // ADC_CONFIG[15:0] = MODE | VBUSCT | VSHCT | VTCT | AVG (TI INA228, Table 7-6).
@@ -459,7 +534,7 @@ class INA228
     return ms == 0u || ms == UINT32_MAX ? 50u : ms;
   }
 
-  bool Fail(Status reason, uint16_t diag_alert = 0)
+  bool FailLocked(Status reason, uint16_t diag_alert = 0)
   {
     configured_ = false;
     pending_ = false;
@@ -492,7 +567,7 @@ class INA228
   bool ReadReg16(uint8_t reg, uint16_t& out)
   {
     uint8_t raw[2] = {};
-    if (device_->MemRead(reg, LibXR::RawData(raw, sizeof(raw)), op_read_block_) !=
+    if (device_->read_(reg, LibXR::RawData(raw, sizeof(raw))) !=
         LibXR::ErrorCode::OK)
     {
       return false;
@@ -508,14 +583,14 @@ class INA228
         static_cast<uint8_t>(value >> 8),
         static_cast<uint8_t>(value & 0xFFu),
     };
-    return device_->MemWrite(reg, LibXR::ConstRawData(raw, sizeof(raw)),
-                             op_write_block_) == LibXR::ErrorCode::OK;
+    return device_->write_(reg, LibXR::ConstRawData(raw, sizeof(raw))) ==
+           LibXR::ErrorCode::OK;
   }
 
   bool ReadReg24(uint8_t reg, uint32_t& out)
   {
     uint8_t raw[3] = {};
-    if (device_->MemRead(reg, LibXR::RawData(raw, sizeof(raw)), op_read_block_) !=
+    if (device_->read_(reg, LibXR::RawData(raw, sizeof(raw))) !=
         LibXR::ErrorCode::OK)
     {
       return false;
@@ -529,7 +604,7 @@ class INA228
   bool ReadReg40(uint8_t reg, uint64_t& out)
   {
     uint8_t raw[5] = {};
-    if (device_->MemRead(reg, LibXR::RawData(raw, sizeof(raw)), op_read_block_) !=
+    if (device_->read_(reg, LibXR::RawData(raw, sizeof(raw))) !=
         LibXR::ErrorCode::OK)
     {
       return false;
@@ -625,6 +700,7 @@ class INA228
   const uint32_t conversion_timeout_ms_;
   bool configured_ = false;
   bool pending_ = false;
+  bool io_failed_ = false;
   uint32_t last_attempt_ms_ = 0;
   uint32_t last_sample_ms_ = 0;
 
@@ -633,12 +709,10 @@ class INA228
   float power_lsb_w_;
   float energy_lsb_j_;
 
+  mutable LibXR::Mutex mutex_;
   Data data_;
   LibXR::Topic topic_data_;
 
-  using Device = decltype(INA228Detail::BindDevice(std::declval<LibXR::I2C&>(), 0));
-  std::optional<Device> device_;
-  LibXR::Semaphore sem_i2c_;
-  LibXR::ReadOperation op_read_block_;
-  LibXR::WriteOperation op_write_block_;
+  std::optional<INA228Detail::DeviceAccess> device_;
+  LibXR::Thread thread_;
 };
