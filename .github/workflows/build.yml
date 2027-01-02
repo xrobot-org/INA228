@@ -1,8 +1,13 @@
 name: Module CI
+
 on:
   push:
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   build:
     uses: xrobot-org/XRobot/.github/workflows/module-ci.yml@v1
